@@ -1,7 +1,7 @@
 import esbuild from "esbuild";
 import process from "process";
 import builtins from "builtin-modules";
-import { copyFileSync } from "fs";
+import { copyFileSync, existsSync } from "fs";
 import { homedir } from "os";
 
 const vault = `${homedir()}/Obsidian/Main/.obsidian/plugins/calendar-to-notes`;
@@ -9,7 +9,12 @@ const vault = `${homedir()}/Obsidian/Main/.obsidian/plugins/calendar-to-notes`;
 const deployPlugin = {
 	name: "vault-deploy",
 	setup(build) {
-		build.onEnd(() => {
+		build.onEnd((result) => {
+			if (result.errors.length > 0) return;
+			if (!existsSync(vault)) {
+				console.warn(`Not copied to a vault: ${vault} does not exist`);
+				return;
+			}
 			copyFileSync("main.js", `${vault}/main.js`);
 			copyFileSync("styles.css", `${vault}/styles.css`);
 			copyFileSync("manifest.json", `${vault}/manifest.json`);
