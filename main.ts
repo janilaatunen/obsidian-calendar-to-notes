@@ -1,5 +1,5 @@
-import { App, Plugin, PluginSettingTab, Setting, Notice, ItemView, WorkspaceLeaf, Modal, requestUrl, Platform, TFile } from 'obsidian';
-import ICAL from 'ical.js';
+import { App, Plugin, PluginSettingTab, Setting, Notice, ItemView, WorkspaceLeaf, Modal, requestUrl, Platform, TFile, normalizePath } from 'obsidian';
+import { CalendarEvent, formatIsoDate, formatTime, getNoteNames, parseEvents } from './events';
 
 const VIEW_TYPE_CALENDAR = 'calendar-view';
 
@@ -19,14 +19,9 @@ const DEFAULT_SETTINGS: MeetingNotesSettings = {
 	hideAllDayEvents: false
 }
 
-interface CalendarEvent {
-	uid: string;
-	summary: string;
-	description: string;
-	location: string;
-	start: Date;
-	end: Date;
-	attendees: string[];
+// Settings and cached events share data.json
+interface PluginData extends Partial<MeetingNotesSettings> {
+	cachedEvents?: (Omit<CalendarEvent, 'start' | 'end'> & { start: string; end: string })[];
 }
 
 export default class MeetingNotesPlugin extends Plugin {
@@ -35,8 +30,7 @@ export default class MeetingNotesPlugin extends Plugin {
 	refreshInterval: number;
 
 	async onload() {
-		await this.loadSettings();
-		await this.loadCachedEvents();
+		await this.loadStoredData();
 
 		console.log('Meeting Notes plugin loaded');
 
@@ -120,53 +114,25 @@ export default class MeetingNotesPlugin extends Plugin {
 		}
 	}
 
-	async loadSettings() {
-		this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+	async loadStoredData() {
+		const { cachedEvents, ...settings } = (await this.loadData() ?? {}) as PluginData;
+		this.settings = { ...DEFAULT_SETTINGS, ...settings };
+		this.events = (cachedEvents ?? []).map(event => ({
+			...event,
+			start: new Date(event.start),
+			end: new Date(event.end)
+		}));
 	}
 
-	async saveSettings() {
-		await this.saveData(this.settings);
+	// Always writes settings and events together, so saving one never drops the other
+	async saveStoredData() {
+		await this.saveData({ ...this.settings, cachedEvents: this.events });
 	}
 
-	async loadCachedEvents() {
-		try {
-			const data = await this.loadData();
-			if (data && data.cachedEvents) {
-				// Convert date strings back to Date objects
-				this.events = data.cachedEvents.map((event: any) => ({
-					...event,
-					start: new Date(event.start),
-					end: new Date(event.end)
-				}));
-				console.log(`Loaded ${this.events.length} cached events`);
-
-				// Update the calendar view if it's open
-				const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_CALENDAR);
-				leaves.forEach(leaf => {
-					if (leaf.view instanceof CalendarView) {
-						leaf.view.refresh();
-					}
-				});
-			}
-		} catch (error) {
-			console.error('Error loading cached events:', error);
-		}
-	}
-
-	async saveEvents() {
-		try {
-			const data = await this.loadData() || {};
-			// Convert Date objects to ISO strings for storage
-			data.cachedEvents = this.events.map(event => ({
-				...event,
-				start: event.start.toISOString(),
-				end: event.end.toISOString()
-			}));
-			await this.saveData(data);
-			console.log(`Cached ${this.events.length} events`);
-		} catch (error) {
-			console.error('Error saving events:', error);
-		}
+	refreshViews() {
+		this.app.workspace.getLeavesOfType(VIEW_TYPE_CALENDAR).forEach(leaf => {
+			if (leaf.view instanceof CalendarView) leaf.view.refresh();
+		});
 	}
 
 	async fetchCalendarEvents(isManual: boolean = false) {
@@ -190,8 +156,9 @@ export default class MeetingNotesPlugin extends Plugin {
 				throw new Error(`HTTP error! status: ${response.status}`);
 			}
 
-			const icsData = response.text;
-			await this.parseICSData(icsData);
+			this.events = parseEvents(response.text, new Date());
+			await this.saveStoredData();
+			this.refreshViews();
 
 			if (isManual) {
 				new Notice(`Loaded ${this.events.length} calendar events`);
@@ -205,119 +172,6 @@ export default class MeetingNotesPlugin extends Plugin {
 			if (isManual) {
 				new Notice('Error fetching calendar events. Check console for details.');
 			}
-		}
-	}
-
-	async parseICSData(icsData: string) {
-		try {
-			const jcalData = ICAL.parse(icsData);
-			const comp = new ICAL.Component(jcalData);
-			const vevents = comp.getAllSubcomponents('vevent');
-
-			// Define date range: 4 weeks before and 6 weeks after today
-			const today = new Date();
-			const fourWeeksAgo = new Date(today);
-			fourWeeksAgo.setDate(today.getDate() - 28);
-			const sixWeeksLater = new Date(today);
-			sixWeeksLater.setDate(today.getDate() + 42);
-
-			console.log(`Filtering events between ${fourWeeksAgo.toLocaleDateString()} and ${sixWeeksLater.toLocaleDateString()}`);
-
-			const allEvents: CalendarEvent[] = [];
-
-			vevents.forEach(vevent => {
-				const event = new ICAL.Event(vevent);
-
-				// Extract attendees
-				const attendees: string[] = [];
-				const attendeeProps = vevent.getAllProperties('attendee');
-				attendeeProps.forEach(prop => {
-					const cn = prop.getParameter('cn');
-					if (cn) {
-						if (Array.isArray(cn)) {
-							attendees.push(...cn);
-						} else {
-							attendees.push(cn);
-						}
-					}
-				});
-
-				// Check if this is a recurring event
-				if (event.isRecurring()) {
-					// Expand recurring events within the date range
-					const expand = new ICAL.RecurExpansion({
-						component: vevent,
-						dtstart: event.startDate
-					});
-
-					let next;
-					while ((next = expand.next())) {
-						const occurrence = next.toJSDate();
-
-						// Stop if we're past our date range
-						if (occurrence > sixWeeksLater) break;
-
-						// Only include if within our date range
-						if (occurrence >= fourWeeksAgo && occurrence <= sixWeeksLater) {
-							const duration = event.duration.toSeconds() * 1000; // Convert to milliseconds
-							const endDate = new Date(occurrence.getTime() + duration);
-
-							allEvents.push({
-								uid: event.uid + '-' + occurrence.getTime(),
-								summary: event.summary || 'Untitled Event',
-								description: event.description || '',
-								location: event.location || '',
-								start: occurrence,
-								end: endDate,
-								attendees: attendees
-							});
-						}
-					}
-				} else {
-					// Single event
-					const startDate = event.startDate.toJSDate();
-
-					if (startDate >= fourWeeksAgo && startDate <= sixWeeksLater) {
-						allEvents.push({
-							uid: event.uid,
-							summary: event.summary || 'Untitled Event',
-							description: event.description || '',
-							location: event.location || '',
-							start: startDate,
-							end: event.endDate.toJSDate(),
-							attendees: attendees
-						});
-					}
-				}
-			});
-
-			// Deduplicate events based on summary and start time
-			const uniqueEvents = new Map<string, CalendarEvent>();
-			allEvents.forEach(event => {
-				const key = `${event.summary}-${event.start.getTime()}`;
-				if (!uniqueEvents.has(key)) {
-					uniqueEvents.set(key, event);
-				}
-			});
-
-			this.events = Array.from(uniqueEvents.values());
-
-			// Sort events by start date
-			this.events.sort((a, b) => a.start.getTime() - b.start.getTime());
-
-			// Save events to cache
-			await this.saveEvents();
-
-			// Update the calendar view if it's open
-			const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_CALENDAR);
-			leaves.forEach(leaf => {
-				if (leaf.view instanceof CalendarView) {
-					leaf.view.refresh();
-				}
-			});
-		} catch (error) {
-			console.error('Error parsing ICS data:', error);
-			new Notice('Error parsing calendar data');
 		}
 	}
 }
@@ -452,13 +306,13 @@ class CalendarView extends ItemView {
 					timeStr = `${this.formatDateOnly(event.start)} - ${this.formatDateOnly(event.end)}`;
 				} else if (isMultiDay) {
 					// Multi-day event with times: show full date+time range
-					timeStr = `${this.formatDateOnly(event.start)} ${this.formatTime(event.start)} - ${this.formatDateOnly(event.end)} ${this.formatTime(event.end)}`;
+					timeStr = `${this.formatDateOnly(event.start)} ${formatTime(event.start)} - ${this.formatDateOnly(event.end)} ${formatTime(event.end)}`;
 				} else if (isAllDay) {
 					// Single-day all-day event
 					timeStr = 'All Day';
 				} else {
 					// Regular single-day event: show time range only
-					timeStr = `${this.formatTime(event.start)} - ${this.formatTime(event.end)}`;
+					timeStr = `${formatTime(event.start)} - ${formatTime(event.end)}`;
 				}
 
 				eventEl.createEl('div', {
@@ -469,7 +323,7 @@ class CalendarView extends ItemView {
 
 				// Create/Open note button
 				const btnContainer = eventEl.createEl('div', { cls: 'meeting-notes-event-actions' });
-				const noteExists = this.noteExistsForEvent(event);
+				const noteExists = this.getNoteForEvent(event) !== null;
 				const createBtn = btnContainer.createEl('button', {
 					text: noteExists ? 'Open Note' : 'Create Note',
 					cls: noteExists ? 'meeting-notes-open-btn' : 'meeting-notes-create-btn'
@@ -581,51 +435,26 @@ class CalendarView extends ItemView {
 		return `${weekday}, ${day}.${month}.${year}`;
 	}
 
-	formatDate(date: Date): string {
-		const year = date.getFullYear();
-		const month = String(date.getMonth() + 1).padStart(2, '0');
-		const day = String(date.getDate()).padStart(2, '0');
-		const hours = String(date.getHours()).padStart(2, '0');
-		const minutes = String(date.getMinutes()).padStart(2, '0');
-		return `${year}-${month}-${day} ${hours}:${minutes}`;
+	getNoteForEvent(event: CalendarEvent): TFile | null {
+		for (const name of getNoteNames(event, this.plugin.events).find) {
+			const file = this.app.vault.getFileByPath(this.getNotePath(name));
+			if (file) return file;
+		}
+		return null;
 	}
 
-	formatTime(date: Date): string {
-		const hours = String(date.getHours()).padStart(2, '0');
-		const minutes = String(date.getMinutes()).padStart(2, '0');
-		return `${hours}:${minutes}`;
-	}
-
-	sanitizeFilename(filename: string): string {
-		// Remove illegal filename characters for cross-platform compatibility
-		// Windows: < > : " / \ | ? *
-		// macOS: : /
-		// Linux: /
-		return filename.replace(/[/\\:*?"<>|]/g, '');
-	}
-
-	getNotePathForEvent(event: CalendarEvent): string {
-		// Use same logic as createNoteFromEvent to build the path
-		const year = event.start.getFullYear();
-		const month = String(event.start.getMonth() + 1).padStart(2, '0');
-		const day = String(event.start.getDate()).padStart(2, '0');
-		const dateStr = `${year}-${month}-${day}`;
-
-		const sanitizedSummary = this.sanitizeFilename(event.summary);
-		const fileName = `${dateStr} - ${sanitizedSummary}.md`;
-		const folderPath = this.plugin.settings.notesFolder;
-
-		return `${folderPath}/${fileName}`;
-	}
-
-	noteExistsForEvent(event: CalendarEvent): boolean {
-		const notePath = this.getNotePathForEvent(event);
-		const file = this.app.vault.getAbstractFileByPath(notePath);
-		return file !== null;
+	getNotePath(name: string): string {
+		return normalizePath(`${this.plugin.settings.notesFolder}/${name}.md`);
 	}
 
 	async createNoteFromEvent(event: CalendarEvent) {
 		try {
+			const existing = this.getNoteForEvent(event);
+			if (existing) {
+				await this.app.workspace.getLeaf(false).openFile(existing);
+				return;
+			}
+
 			// Read the template
 			const templatePath = this.plugin.settings.templatePath + '.md';
 			const templateFile = this.app.vault.getAbstractFileByPath(templatePath);
@@ -637,15 +466,8 @@ class CalendarView extends ItemView {
 
 			const templateContent = await this.app.vault.read(templateFile as TFile);
 
-			// Format the date for the filename and frontmatter
-			const year = event.start.getFullYear();
-			const month = String(event.start.getMonth() + 1).padStart(2, '0');
-			const day = String(event.start.getDate()).padStart(2, '0');
-			const hours = String(event.start.getHours()).padStart(2, '0');
-			const minutes = String(event.start.getMinutes()).padStart(2, '0');
-
-			const dateStr = `${year}-${month}-${day}`; // YYYY-MM-DD
-			const timeStr = `${hours}:${minutes}`; // 24-hour format
+			const dateStr = formatIsoDate(event.start);
+			const timeStr = formatTime(event.start);
 
 			// Replace placeholders in template (preserve line breaks)
 			let noteContent = templateContent;
@@ -690,9 +512,8 @@ class CalendarView extends ItemView {
 				hasDescription: !!event.description
 			});
 
-			// Get note path using same logic as noteExistsForEvent
-			const filePath = this.getNotePathForEvent(event);
-			const folderPath = this.plugin.settings.notesFolder;
+			const filePath = this.getNotePath(getNoteNames(event, this.plugin.events).create);
+			const folderPath = normalizePath(this.plugin.settings.notesFolder);
 
 			// Ensure folder exists
 			const folder = this.app.vault.getAbstractFileByPath(folderPath);
@@ -700,19 +521,9 @@ class CalendarView extends ItemView {
 				await this.app.vault.createFolder(folderPath);
 			}
 
-			// Check if note already exists
-			const existingFile = this.app.vault.getAbstractFileByPath(filePath);
-
-			if (existingFile) {
-				new Notice(`Opening existing note`);
-				// Open the existing note
-				await this.app.workspace.openLinkText(filePath, '', false);
-			} else {
-				const newFile = await this.app.vault.create(filePath, noteContent);
-				new Notice(`Created note`);
-				// Open the new note
-				await this.app.workspace.openLinkText(filePath, '', false);
-			}
+			const newFile = await this.app.vault.create(filePath, noteContent);
+			new Notice('Created note');
+			await this.app.workspace.getLeaf(false).openFile(newFile);
 		} catch (error) {
 			console.error('Error creating note:', error);
 			new Notice('Error creating note. Check console for details.');
@@ -746,7 +557,7 @@ class SettingsModal extends Modal {
 				.setValue(this.plugin.settings.icsUrl)
 				.onChange(async (value) => {
 					this.plugin.settings.icsUrl = value;
-					await this.plugin.saveSettings();
+					await this.plugin.saveStoredData();
 				}));
 
 		new Setting(contentEl)
@@ -757,7 +568,7 @@ class SettingsModal extends Modal {
 				.setValue(this.plugin.settings.templatePath)
 				.onChange(async (value) => {
 					this.plugin.settings.templatePath = value;
-					await this.plugin.saveSettings();
+					await this.plugin.saveStoredData();
 				}));
 
 		new Setting(contentEl)
@@ -768,7 +579,7 @@ class SettingsModal extends Modal {
 				.setValue(this.plugin.settings.notesFolder)
 				.onChange(async (value) => {
 					this.plugin.settings.notesFolder = value;
-					await this.plugin.saveSettings();
+					await this.plugin.saveStoredData();
 				}));
 
 		new Setting(contentEl)
@@ -778,7 +589,7 @@ class SettingsModal extends Modal {
 				.setValue(this.plugin.settings.trimTeamsLinks)
 				.onChange(async (value) => {
 					this.plugin.settings.trimTeamsLinks = value;
-					await this.plugin.saveSettings();
+					await this.plugin.saveStoredData();
 				}));
 
 		new Setting(contentEl)
@@ -821,7 +632,7 @@ class MeetingNotesSettingTab extends PluginSettingTab {
 				.setValue(this.plugin.settings.icsUrl)
 				.onChange(async (value) => {
 					this.plugin.settings.icsUrl = value;
-					await this.plugin.saveSettings();
+					await this.plugin.saveStoredData();
 				}));
 
 		new Setting(containerEl)
@@ -831,14 +642,8 @@ class MeetingNotesSettingTab extends PluginSettingTab {
 				.setValue(this.plugin.settings.hideAllDayEvents)
 				.onChange(async (value) => {
 					this.plugin.settings.hideAllDayEvents = value;
-					await this.plugin.saveSettings();
-					// Refresh the calendar view
-					const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_CALENDAR);
-					leaves.forEach(leaf => {
-						if (leaf.view instanceof CalendarView) {
-							leaf.view.refresh();
-						}
-					});
+					await this.plugin.saveStoredData();
+					this.plugin.refreshViews();
 				}));
 
 		containerEl.createEl('h2', { text: 'Note Creation' });
@@ -851,7 +656,7 @@ class MeetingNotesSettingTab extends PluginSettingTab {
 				.setValue(this.plugin.settings.templatePath)
 				.onChange(async (value) => {
 					this.plugin.settings.templatePath = value;
-					await this.plugin.saveSettings();
+					await this.plugin.saveStoredData();
 				}));
 
 		new Setting(containerEl)
@@ -862,7 +667,7 @@ class MeetingNotesSettingTab extends PluginSettingTab {
 				.setValue(this.plugin.settings.notesFolder)
 				.onChange(async (value) => {
 					this.plugin.settings.notesFolder = value;
-					await this.plugin.saveSettings();
+					await this.plugin.saveStoredData();
 				}));
 
 		new Setting(containerEl)
@@ -872,7 +677,7 @@ class MeetingNotesSettingTab extends PluginSettingTab {
 				.setValue(this.plugin.settings.trimTeamsLinks)
 				.onChange(async (value) => {
 					this.plugin.settings.trimTeamsLinks = value;
-					await this.plugin.saveSettings();
+					await this.plugin.saveStoredData();
 				}));
 	}
 }
