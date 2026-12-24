@@ -1,135 +1,184 @@
-.meeting-notes-view {
-	padding: 10px;
-	font-size: 0.9em;
+.view-content.ctn-view {
+	padding: var(--size-4-2);
+	font-size: var(--font-ui-small);
 }
 
-.meeting-notes-header {
+.ctn-header,
+.ctn-nav,
+.ctn-status {
 	display: flex;
+	align-items: center;
+}
+
+.ctn-header {
 	justify-content: space-between;
-	align-items: center;
-	margin-bottom: 15px;
-	padding-bottom: 10px;
-	border-bottom: 1px solid var(--background-modifier-border);
+	min-height: 30px;
+	padding-inline-start: var(--size-4-2);
 }
 
-.meeting-notes-nav-left {
-	display: flex;
-	align-items: center;
-	gap: 6px;
+.ctn-month {
+	font-weight: var(--font-semibold);
 }
 
-.meeting-notes-nav-right {
-	display: flex;
-	align-items: center;
+.ctn-text-button.clickable-icon {
+	font-size: var(--font-ui-smaller);
+	color: var(--text-muted);
 }
 
-.meeting-notes-icon-btn {
-	padding: 4px;
-	cursor: pointer;
-	border-radius: 4px;
-	display: flex;
-	align-items: center;
-	justify-content: center;
-	background: transparent;
-	border: none;
-	color: var(--icon-color);
-	opacity: 0.8;
+/* Week strip */
+.ctn-week {
+	display: grid;
+	grid-template-columns: repeat(7, 1fr);
+	margin-block: var(--size-4-1) var(--size-4-3);
 }
 
-.meeting-notes-icon-btn:hover {
-	opacity: 1;
+.ctn-day.clickable-icon {
+	flex-direction: column;
+	gap: 2px;
+	padding: var(--size-4-1) 0;
+	color: var(--text-normal);
+	font-variant-numeric: tabular-nums;
+}
+
+.ctn-day-name {
+	font-size: var(--font-ui-smaller);
+	color: var(--text-muted);
+}
+
+.ctn-day-number {
+	font-size: var(--font-ui-small);
+}
+
+.ctn-day.is-selected {
 	background: var(--background-modifier-hover);
 }
 
-.meeting-notes-icon-btn svg {
-	width: 16px;
-	height: 16px;
+.ctn-day.is-today .ctn-day-number {
+	color: var(--text-accent);
+	font-weight: var(--font-bold);
 }
 
-.meeting-notes-date-display {
-	font-size: 0.95em;
-	margin-left: 4px;
+.ctn-day-dot {
+	width: 4px;
+	height: 4px;
+	border-radius: 50%;
 }
 
-.meeting-notes-today-btn {
-	padding: 4px 10px;
-	cursor: pointer;
-	border-radius: 4px;
-	font-size: 0.85em;
-	background: transparent;
-	border: none;
+.ctn-day-dot.has-events {
+	background: var(--text-muted);
 }
 
-.meeting-notes-today-btn:hover {
-	background: var(--background-modifier-hover);
+.ctn-day-heading {
+	padding: var(--size-4-2);
+	border-top: 1px solid var(--background-modifier-border);
+	font-weight: var(--font-semibold);
 }
 
-.meeting-notes-list {
+/* Events */
+.ctn-event {
+	display: grid;
+	grid-template-columns: max-content 1fr auto;
+	gap: var(--size-4-2);
+	padding: var(--size-4-2);
+	border-radius: var(--radius-s);
+	line-height: var(--line-height-tight);
+}
+
+.ctn-time {
+	min-width: 46px;
+	font-variant-numeric: tabular-nums;
+}
+
+.ctn-time-end,
+.ctn-meta,
+.ctn-event.is-past .ctn-time,
+.ctn-event.is-past .ctn-title {
+	color: var(--text-muted);
+}
+
+.ctn-body {
+	min-width: 0;
+	overflow-wrap: anywhere;
+}
+
+.ctn-title {
+	font-weight: var(--font-medium);
+}
+
+.ctn-event.is-past .ctn-title {
+	font-weight: var(--font-normal);
+}
+
+.ctn-time-end,
+.ctn-meta {
+	margin-top: 2px;
+	font-size: var(--font-ui-smaller);
+}
+
+.ctn-event.is-now {
+	background: color-mix(in oklch, var(--interactive-accent) 10%, transparent);
+}
+
+.ctn-cta {
+	margin-top: var(--size-4-2);
+}
+
+.ctn-note.clickable-icon {
+	align-self: start;
+	min-width: 28px;
+	min-height: 28px;
+	margin-block: -4px;
+}
+
+.ctn-note.has-note {
+	color: var(--text-accent);
+}
+
+/* Empty and status */
+.ctn-empty {
 	display: flex;
 	flex-direction: column;
-	gap: 12px;
-}
-
-.meeting-notes-empty {
+	align-items: flex-start;
+	gap: var(--size-4-2);
+	padding: var(--size-4-2);
 	color: var(--text-muted);
-	text-align: center;
-	padding: 20px;
-	font-size: 0.9em;
+	line-height: var(--line-height-tight);
 }
 
-.meeting-notes-event {
-	padding: 12px;
-	border: 1px solid var(--background-modifier-border);
-	border-radius: 6px;
-	background: var(--background-secondary);
+.ctn-empty-title {
+	color: var(--text-normal);
+	font-weight: var(--font-medium);
 }
 
-.meeting-notes-event-title {
-	font-weight: 600;
-	margin-bottom: 6px;
-	font-size: 1em;
-}
-
-.meeting-notes-event-time {
+.ctn-status {
+	justify-content: space-between;
+	gap: var(--size-4-2);
+	margin-top: var(--size-4-3);
+	padding: var(--size-4-2);
+	border-top: 1px solid var(--background-modifier-border);
 	color: var(--text-muted);
-	font-size: 0.85em;
-	margin-bottom: 4px;
+	font-size: var(--font-ui-smaller);
 }
 
-.meeting-notes-event-location {
-	color: var(--text-muted);
-	font-size: 0.85em;
-	margin-bottom: 8px;
+.ctn-status-icon {
+	display: flex;
+	color: var(--text-warning);
 }
 
-.meeting-notes-event-actions {
-	margin-top: 10px;
+.ctn-status.is-error > span:nth-child(2) {
+	flex: 1;
+	color: var(--text-normal);
 }
 
-.meeting-notes-create-btn {
-	padding: 6px 12px;
-	cursor: pointer;
-	border-radius: 4px;
-	font-size: 0.9em;
-	background: transparent;
-	border: none;
+/* Phones: comfortable touch targets */
+.is-mobile .ctn-nav .clickable-icon,
+.is-mobile .ctn-status .clickable-icon {
+	min-width: 44px;
+	min-height: 44px;
 }
 
-.meeting-notes-create-btn:hover {
-	background: var(--background-modifier-hover);
-}
-
-.meeting-notes-open-btn {
-	padding: 6px 12px;
-	cursor: pointer;
-	border-radius: 4px;
-	font-size: 0.9em;
-	background: var(--interactive-accent);
-	color: var(--text-on-accent);
-	border: none;
-	opacity: 0.85;
-}
-
-.meeting-notes-open-btn:hover {
-	opacity: 1;
+.is-mobile .ctn-note.clickable-icon {
+	min-width: 44px;
+	min-height: 44px;
+	margin-block: -10px;
 }

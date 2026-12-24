@@ -1,5 +1,5 @@
-import { App, Plugin, PluginSettingTab, Setting, Notice, ItemView, WorkspaceLeaf, Modal, requestUrl, Platform, TFile, normalizePath } from 'obsidian';
-import { CalendarEvent, formatIsoDate, formatTime, getNoteNames, parseEvents } from './events';
+import { App, Plugin, PluginSettingTab, Setting, Notice, ItemView, WorkspaceLeaf, Modal, requestUrl, Platform, TFile, normalizePath, debounce, moment, setIcon } from 'obsidian';
+import { CalendarEvent, formatIsoDate, formatTime, getEventWindow, getNoteNames, parseEvents, WEEKS_AHEAD, WEEKS_BACK } from './events';
 
 const VIEW_TYPE_CALENDAR = 'calendar-view';
 
@@ -22,11 +22,14 @@ const DEFAULT_SETTINGS: MeetingNotesSettings = {
 // Settings and cached events share data.json
 interface PluginData extends Partial<MeetingNotesSettings> {
 	cachedEvents?: (Omit<CalendarEvent, 'start' | 'end'> & { start: string; end: string })[];
+	lastSync?: string;
 }
 
 export default class MeetingNotesPlugin extends Plugin {
 	settings: MeetingNotesSettings;
 	events: CalendarEvent[] = [];
+	lastSync: Date | null = null;
+	syncFailed = false;
 	refreshInterval: number;
 
 	async onload() {
@@ -115,8 +118,9 @@ export default class MeetingNotesPlugin extends Plugin {
 	}
 
 	async loadStoredData() {
-		const { cachedEvents, ...settings } = (await this.loadData() ?? {}) as PluginData;
+		const { cachedEvents, lastSync, ...settings } = (await this.loadData() ?? {}) as PluginData;
 		this.settings = { ...DEFAULT_SETTINGS, ...settings };
+		this.lastSync = lastSync ? new Date(lastSync) : null;
 		this.events = (cachedEvents ?? []).map(event => ({
 			...event,
 			start: new Date(event.start),
@@ -126,7 +130,7 @@ export default class MeetingNotesPlugin extends Plugin {
 
 	// Always writes settings and events together, so saving one never drops the other
 	async saveStoredData() {
-		await this.saveData({ ...this.settings, cachedEvents: this.events });
+		await this.saveData({ ...this.settings, cachedEvents: this.events, lastSync: this.lastSync ?? undefined });
 	}
 
 	refreshViews() {
@@ -157,6 +161,8 @@ export default class MeetingNotesPlugin extends Plugin {
 			}
 
 			this.events = parseEvents(response.text, new Date());
+			this.lastSync = new Date();
+			this.syncFailed = false;
 			await this.saveStoredData();
 			this.refreshViews();
 
@@ -169,6 +175,8 @@ export default class MeetingNotesPlugin extends Plugin {
 			});
 		} catch (error) {
 			console.error('Error fetching calendar:', error);
+			this.syncFailed = true;
+			this.refreshViews();
 			if (isManual) {
 				new Notice('Error fetching calendar events. Check console for details.');
 			}
@@ -179,6 +187,7 @@ export default class MeetingNotesPlugin extends Plugin {
 class CalendarView extends ItemView {
 	plugin: MeetingNotesPlugin;
 	currentDate: Date;
+	private renderedToday: Date;
 
 	constructor(leaf: WorkspaceLeaf, plugin: MeetingNotesPlugin) {
 		super(leaf);
@@ -193,7 +202,7 @@ class CalendarView extends ItemView {
 	}
 
 	getDisplayText() {
-		return 'Meeting Notes';
+		return 'Calendar to Notes';
 	}
 
 	getIcon() {
@@ -201,179 +210,216 @@ class CalendarView extends ItemView {
 	}
 
 	async onOpen() {
-		const container = this.containerEl.children[1];
-		container.empty();
-		container.addClass('meeting-notes-view');
+		this.contentEl.addClass('ctn-view');
+		this.refresh();
 
+		// Keep "now", the current day and note icons up to date
+		this.registerInterval(window.setInterval(() => this.updateClock(), 60 * 1000));
+		const refreshSoon = debounce(() => this.refresh(), 200, true);
+		this.app.workspace.onLayoutReady(() => {
+			this.registerEvent(this.app.vault.on('create', refreshSoon));
+			this.registerEvent(this.app.vault.on('delete', refreshSoon));
+			this.registerEvent(this.app.vault.on('rename', refreshSoon));
+		});
+	}
+
+	private updateClock() {
+		const today = moment().startOf('day');
+		if (!today.isSame(this.renderedToday, 'day') && moment(this.currentDate).isSame(this.renderedToday, 'day')) {
+			this.currentDate = today.toDate();
+		}
 		this.refresh();
 	}
 
 	refresh() {
-		const container = this.containerEl.children[1];
+		const container = this.contentEl;
+		// Keep keyboard focus and scroll position across the re-render
+		const active = container.contains(container.ownerDocument.activeElement)
+			? container.ownerDocument.activeElement?.getAttribute('data-focus') : null;
+		const { scrollTop } = container;
 		container.empty();
+		this.renderedToday = moment().startOf('day').toDate();
+		this.renderContent(container);
+		container.scrollTop = scrollTop;
+		if (active) {
+			const buttons = Array.from(container.querySelectorAll<HTMLElement>('[data-focus]'));
+			(buttons.find(el => el.getAttribute('data-focus') === active) ?? container.querySelector<HTMLElement>('.is-selected'))?.focus();
+		}
+	}
 
-		// Header with navigation
-		const header = container.createEl('div', { cls: 'meeting-notes-header' });
+	private renderContent(container: HTMLElement) {
+		this.renderHeader(container);
+		if (!this.plugin.settings.icsUrl) {
+			this.renderSetup(container);
+			return;
+		}
+		this.renderWeek(container);
+		this.renderDay(container);
+		this.renderStatus(container);
+	}
 
-		// Left-aligned navigation group
-		const leftNav = header.createEl('div', { cls: 'meeting-notes-nav-left' });
+	private goTo(date: Date) {
+		this.currentDate = moment(date).startOf('day').toDate();
+		this.refresh();
+	}
 
-		// Today button
-		const todayBtn = leftNav.createEl('button', {
-			text: 'Today',
-			cls: 'meeting-notes-today-btn'
+	private iconButton(parent: HTMLElement, icon: string, label: string, onClick: () => void) {
+		const button = parent.createEl('button', { cls: 'clickable-icon', attr: { 'aria-label': label, 'data-focus': label } });
+		setIcon(button, icon);
+		button.addEventListener('click', onClick);
+		return button;
+	}
+
+	private renderHeader(container: HTMLElement) {
+		const header = container.createDiv({ cls: 'ctn-header' });
+		const configured = !!this.plugin.settings.icsUrl;
+		header.createDiv({ cls: 'ctn-month', text: configured ? moment(this.currentDate).format('MMMM YYYY') : 'Calendar' });
+		if (!configured) return;
+		const nav = header.createDiv({ cls: 'ctn-nav' });
+		if (!moment(this.currentDate).isSame(moment(), 'day')) {
+			const today = nav.createEl('button', { cls: 'ctn-text-button clickable-icon', text: 'Today', attr: { 'data-focus': 'today' } });
+			today.addEventListener('click', () => this.goTo(new Date()));
+		}
+		this.iconButton(nav, 'chevron-left', 'Previous week', () => this.goTo(moment(this.currentDate).subtract(7, 'days').toDate()));
+		this.iconButton(nav, 'chevron-right', 'Next week', () => this.goTo(moment(this.currentDate).add(7, 'days').toDate()));
+	}
+
+	private renderSetup(container: HTMLElement) {
+		const empty = container.createDiv({ cls: 'ctn-empty' });
+		empty.createDiv({ cls: 'ctn-empty-title', text: 'Connect your calendar' });
+		empty.createDiv({ text: 'Add the ICS link from Outlook, Google Calendar or another calendar to see your meetings here.' });
+		const button = empty.createEl('button', { cls: 'mod-cta', text: 'Add calendar link' });
+		button.addEventListener('click', () => {
+			const setting = (this.app as unknown as { setting: { open(): void; openTabById(id: string): void } }).setting;
+			setting.open();
+			setting.openTabById(this.plugin.manifest.id);
 		});
-		todayBtn.addEventListener('click', () => {
-			this.currentDate = new Date();
-			this.currentDate.setHours(0, 0, 0, 0);
-			this.refresh();
-		});
+	}
 
-		// Previous day button
-		const prevBtn = leftNav.createEl('button', {
-			cls: 'meeting-notes-icon-btn',
-			attr: { 'aria-label': 'Previous day' }
-		});
-		prevBtn.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>';
-		prevBtn.addEventListener('click', () => {
-			this.currentDate.setDate(this.currentDate.getDate() - 1);
-			this.refresh();
-		});
-
-		// Next day button
-		const nextBtn = leftNav.createEl('button', {
-			cls: 'meeting-notes-icon-btn',
-			attr: { 'aria-label': 'Next day' }
-		});
-		nextBtn.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>';
-		nextBtn.addEventListener('click', () => {
-			this.currentDate.setDate(this.currentDate.getDate() + 1);
-			this.refresh();
-		});
-
-		// Current date display
-		const dateDisplay = leftNav.createEl('div', {
-			cls: 'meeting-notes-date-display',
-			text: this.formatDateHeader(this.currentDate)
-		});
-
-		// Right-aligned navigation group
-		const rightNav = header.createEl('div', { cls: 'meeting-notes-nav-right' });
-
-		// Refresh button
-		const refreshBtn = rightNav.createEl('button', {
-			cls: 'meeting-notes-icon-btn',
-			attr: { 'aria-label': 'Refresh events' }
-		});
-		refreshBtn.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"></polyline><polyline points="1 20 1 14 7 14"></polyline><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path></svg>';
-		refreshBtn.addEventListener('click', () => {
-			this.plugin.fetchCalendarEvents(true);
-		});
-
-		// Events list
-		const eventsList = container.createEl('div', { cls: 'meeting-notes-list' });
-
-		// Filter events for current date
-		const dayEvents = this.getEventsForDate(this.currentDate);
-
-		if (this.plugin.events.length === 0) {
-			eventsList.createEl('p', {
-				text: 'No events loaded. Configure your ICS URL in settings and click Refresh.',
-				cls: 'meeting-notes-empty'
-			});
-		} else if (dayEvents.length === 0) {
-			eventsList.createEl('p', {
-				text: 'No events on this day.',
-				cls: 'meeting-notes-empty'
-			});
-		} else {
-			dayEvents.forEach(event => {
-				const eventEl = eventsList.createEl('div', { cls: 'meeting-notes-event' });
-
-				// Event summary
-				eventEl.createEl('div', {
-					text: event.summary,
-					cls: 'meeting-notes-event-title'
-				});
-
-				// Event time
-				const isAllDay = this.isAllDayEvent(event);
-				const isMultiDay = this.isMultiDayEvent(event);
-
-				let timeStr: string;
-				if (isAllDay && isMultiDay) {
-					// All-day multi-day event: show date range
-					timeStr = `${this.formatDateOnly(event.start)} - ${this.formatDateOnly(event.end)}`;
-				} else if (isMultiDay) {
-					// Multi-day event with times: show full date+time range
-					timeStr = `${this.formatDateOnly(event.start)} ${formatTime(event.start)} - ${this.formatDateOnly(event.end)} ${formatTime(event.end)}`;
-				} else if (isAllDay) {
-					// Single-day all-day event
-					timeStr = 'All Day';
-				} else {
-					// Regular single-day event: show time range only
-					timeStr = `${formatTime(event.start)} - ${formatTime(event.end)}`;
+	private renderWeek(container: HTMLElement) {
+		const week = container.createDiv({ cls: 'ctn-week' });
+		const first = moment(this.currentDate).startOf('isoWeek');
+		for (let i = 0; i < 7; i++) {
+			const day = first.clone().add(i, 'days');
+			const count = this.getEventsForDate(day.toDate()).length;
+			const selected = day.isSame(this.currentDate, 'day');
+			const isToday = day.isSame(moment(), 'day');
+			const button = week.createEl('button', {
+				cls: 'ctn-day clickable-icon',
+				attr: {
+					'aria-label': `${day.format('dddd D MMMM')}, ${count === 1 ? '1 event' : `${count} events`}`,
+					'aria-pressed': String(selected),
+					'data-focus': day.format('YYYY-MM-DD')
 				}
-
-				eventEl.createEl('div', {
-					text: timeStr,
-					cls: 'meeting-notes-event-time'
-				});
-
-
-				// Create/Open note button
-				const btnContainer = eventEl.createEl('div', { cls: 'meeting-notes-event-actions' });
-				const noteExists = this.getNoteForEvent(event) !== null;
-				const createBtn = btnContainer.createEl('button', {
-					text: noteExists ? 'Open Note' : 'Create Note',
-					cls: noteExists ? 'meeting-notes-open-btn' : 'meeting-notes-create-btn'
-				});
-				createBtn.addEventListener('click', () => {
-					this.createNoteFromEvent(event);
-				});
 			});
+			button.toggleClass('is-selected', selected);
+			button.toggleClass('is-today', isToday);
+			if (isToday) button.setAttribute('aria-current', 'date');
+			button.createSpan({ cls: 'ctn-day-name', text: day.format('dd') });
+			button.createSpan({ cls: 'ctn-day-number', text: day.format('D') });
+			button.createSpan({ cls: count ? 'ctn-day-dot has-events' : 'ctn-day-dot' });
+			button.addEventListener('click', () => this.goTo(day.toDate()));
+		}
+	}
+
+	private renderDay(container: HTMLElement) {
+		const now = new Date();
+		const date = moment(this.currentDate);
+		const isToday = date.isSame(now, 'day');
+		container.createDiv({ cls: 'ctn-day-heading', text: (isToday ? 'Today, ' : '') + date.format('dddd D MMMM') });
+
+		const events = this.getEventsForDate(this.currentDate);
+		if (events.length === 0) {
+			const empty = container.createDiv({ cls: 'ctn-empty' });
+			empty.createDiv({ cls: 'ctn-empty-title', text: 'Nothing scheduled' });
+			const { from, to } = getEventWindow(now);
+			if (!date.isBetween(from, to, 'day', '[]')) {
+				empty.empty();
+				empty.createDiv({ cls: 'ctn-empty-title', text: 'No events loaded for this day' });
+				empty.createDiv({ text: `Events load from ${WEEKS_BACK} weeks back to ${WEEKS_AHEAD} weeks ahead.` });
+				return;
+			}
+			const next = this.plugin.events.find(e => e.start > this.currentDate && !this.isAllDayEvent(e));
+			if (next) {
+				empty.createDiv({ text: `Next: ${next.summary}, ${moment(next.start).format('ddd D MMM HH:mm')}` });
+				const button = empty.createEl('button', { text: `Go to ${moment(next.start).format('dddd')}`, attr: { 'data-focus': 'next' } });
+				button.addEventListener('click', () => this.goTo(next.start));
+			}
+			return;
+		}
+
+		// The meeting to act on: the current one, otherwise the next one today
+		const focus = isToday ? events.find(e => !this.isAllDayEvent(e) && e.end > now) : undefined;
+		const list = container.createDiv({ cls: 'ctn-list' });
+		events.forEach(event => this.renderEvent(list, event, now, event === focus));
+	}
+
+	private renderEvent(list: HTMLElement, event: CalendarEvent, now: Date, isFocus: boolean) {
+		const allDay = this.isAllDayEvent(event);
+		const hasNote = this.getNoteForEvent(event) !== null;
+		const isNow = !allDay && event.start <= now && event.end > now;
+		const row = list.createDiv({ cls: 'ctn-event' });
+		row.toggleClass('is-past', event.end <= now);
+		row.toggleClass('is-now', isNow);
+
+		const time = row.createDiv({ cls: 'ctn-time' });
+		if (allDay) {
+			time.setText('All day');
+		} else {
+			// An event that crosses midnight shows only the hours on this day
+			const day = moment(this.currentDate);
+			time.createDiv({ text: day.isSame(event.start, 'day') ? formatTime(event.start) : '00:00' });
+			time.createDiv({ cls: 'ctn-time-end', text: day.isSame(event.end, 'day') ? formatTime(event.end) : '24:00' });
+		}
+
+		const body = row.createDiv({ cls: 'ctn-body' });
+		body.createDiv({ cls: 'ctn-title', text: event.summary });
+		const meta: string[] = [];
+		if (isNow) meta.push(`Ends ${moment(event.end).from(now)}`);
+		else if (isFocus) meta.push(`Starts ${moment(event.start).from(now)}`);
+		if (allDay && this.isMultiDayEvent(event)) meta.push(`Until ${moment(event.end).subtract(1, 'ms').format('ddd D MMM')}`);
+		if (!allDay && moment(event.end).subtract(1, 'ms').isAfter(event.start, 'day')) meta.push(`Until ${moment(event.end).format('ddd D MMM HH:mm')}`);
+		if (event.location) meta.push(event.location);
+		if (event.attendees.length) meta.push(event.attendees.length === 1 ? '1\u00a0person' : `${event.attendees.length}\u00a0people`);
+		if (meta.length) body.createDiv({ cls: 'ctn-meta', text: meta.join(' · ') });
+
+		if (isFocus) {
+			const button = body.createEl('button', { cls: 'mod-cta ctn-cta', text: hasNote ? 'Open note' : 'Create note', attr: { 'data-focus': 'focus-note' } });
+			button.addEventListener('click', () => void this.createNoteFromEvent(event));
+		} else {
+			const label = `${hasNote ? 'Open' : 'Create'} note for ${event.summary}`;
+			const button = this.iconButton(row, hasNote ? 'file-text' : 'file-plus', label, () => void this.createNoteFromEvent(event));
+			button.addClass('ctn-note');
+			button.toggleClass('has-note', hasNote);
+		}
+	}
+
+	private renderStatus(container: HTMLElement) {
+		const { syncFailed, lastSync } = this.plugin;
+		const status = container.createDiv({ cls: 'ctn-status', attr: { role: 'status' } });
+		status.toggleClass('is-error', syncFailed);
+		const when = lastSync ? moment(lastSync).calendar({ sameDay: 'HH:mm', lastDay: '[yesterday] HH:mm', lastWeek: 'ddd HH:mm', sameElse: 'D MMM HH:mm' }) : null;
+		if (syncFailed) {
+			const icon = status.createSpan({ cls: 'ctn-status-icon' });
+			setIcon(icon, 'alert-triangle');
+			status.createSpan({ text: 'Couldn\'t update the calendar.' + (when ? ` Showing events from ${when}.` : '') });
+			const retry = status.createEl('button', { text: 'Retry', attr: { 'data-focus': 'retry' } });
+			retry.addEventListener('click', () => void this.plugin.fetchCalendarEvents(true));
+		} else {
+			status.createSpan({ text: when ? `Updated ${when}` : 'Not updated yet' });
+			this.iconButton(status, 'refresh-cw', 'Refresh events', () => void this.plugin.fetchCalendarEvents(true));
 		}
 	}
 
 	getEventsForDate(date: Date): CalendarEvent[] {
-		// Create start and end of target day in local time
-		const dayStart = new Date(date);
-		dayStart.setHours(0, 0, 0, 0);
-
-		const dayEnd = new Date(date);
-		dayEnd.setHours(23, 59, 59, 999);
-
-		console.log(`Filtering events for: ${dayStart.toLocaleDateString()} (${dayStart.toISOString()} to ${dayEnd.toISOString()})`);
+		const dayStart = moment(date).startOf('day').toDate();
+		const dayEnd = moment(date).endOf('day').toDate();
 
 		const filtered = this.plugin.events.filter(event => {
-			const eventStart = new Date(event.start);
-			const eventEnd = new Date(event.end);
-			const isAllDay = this.isAllDayEvent(event);
-
-			// Hide all-day events if setting is enabled
-			if (this.plugin.settings.hideAllDayEvents && isAllDay) {
-				return false;
-			}
-
-			// For all-day events, the end time is at 00:00 of the next day
-			// Subtract 1ms so they don't appear on the end day
-			if (isAllDay) {
-				eventEnd.setTime(eventEnd.getTime() - 1);
-			}
-
-			// Check if event overlaps with the target day
-			const matches = (eventStart >= dayStart && eventStart <= dayEnd) ||
-				   (eventEnd >= dayStart && eventEnd <= dayEnd) ||
-				   (eventStart < dayStart && eventEnd > dayEnd);
-
-			if (matches) {
-				console.log(`  ✓ ${event.summary}: ${eventStart.toLocaleString()}`);
-			}
-
-			return matches;
+			if (this.plugin.settings.hideAllDayEvents && this.isAllDayEvent(event)) return false;
+			// An event that ends at midnight does not reach into the next day
+			return event.start <= dayEnd && (event.end > dayStart || event.start >= dayStart);
 		});
-
-		console.log(`Found ${filtered.length} events for this day`);
 
 		// Sort events: all-day events first, then by start time
 		filtered.sort((a, b) => {
@@ -407,7 +453,8 @@ class CalendarView extends ItemView {
 		const endDate = new Date(event.end);
 		endDate.setHours(0, 0, 0, 0);
 
-		const daysDiff = (endDate.getTime() - startDate.getTime()) / (1000 * 60 * 60 * 24);
+		// Rounded, because a day can be 23 or 25 hours long
+		const daysDiff = Math.round((endDate.getTime() - startDate.getTime()) / (1000 * 60 * 60 * 24));
 
 		// For all-day events, they end at 00:00 of the next day
 		// So a 1-day event has daysDiff = 1, only >1 is truly multi-day
@@ -417,22 +464,6 @@ class CalendarView extends ItemView {
 
 		// For timed events, if end date is after start date, it's multi-day
 		return endDate.getTime() > startDate.getTime();
-	}
-
-	formatDateOnly(date: Date): string {
-		const day = String(date.getDate()).padStart(2, '0');
-		const month = String(date.getMonth() + 1).padStart(2, '0');
-		const year = date.getFullYear();
-		return `${day}.${month}.${year}`;
-	}
-
-	formatDateHeader(date: Date): string {
-		const weekdays = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-		const weekday = weekdays[date.getDay()];
-		const day = String(date.getDate()).padStart(2, '0');
-		const month = String(date.getMonth() + 1).padStart(2, '0');
-		const year = date.getFullYear();
-		return `${weekday}, ${day}.${month}.${year}`;
 	}
 
 	getNoteForEvent(event: CalendarEvent): TFile | null {
