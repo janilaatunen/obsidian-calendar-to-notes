@@ -1,10 +1,11 @@
-import { App, Plugin, PluginSettingTab, Setting, Notice, ItemView, WorkspaceLeaf, Modal, requestUrl, Platform, TFile, normalizePath, debounce, moment, setIcon } from 'obsidian';
+import { App, Plugin, PluginSettingTab, SettingDefinitionItem, Notice, ItemView, WorkspaceLeaf, requestUrl, Platform, TFile, normalizePath, debounce, moment, setIcon } from 'obsidian';
 import { CalendarEvent, formatIsoDate, formatTime, getEventWindow, getNoteNames, parseEvents, WEEKS_AHEAD, WEEKS_BACK } from './events';
 
 const VIEW_TYPE_CALENDAR = 'calendar-view';
+const DEFAULT_SECRET_NAME = 'calendar-to-notes-link';
 
 interface MeetingNotesSettings {
-	icsUrl: string;
+	calendarSecret: string;
 	templatePath: string;
 	notesFolder: string;
 	trimTeamsLinks: boolean;
@@ -12,8 +13,8 @@ interface MeetingNotesSettings {
 }
 
 const DEFAULT_SETTINGS: MeetingNotesSettings = {
-	icsUrl: '',
-	templatePath: 'Templates/Meeting',
+	calendarSecret: '',
+	templatePath: 'Templates/Meeting.md',
 	notesFolder: 'Notes',
 	trimTeamsLinks: true,
 	hideAllDayEvents: false
@@ -23,6 +24,8 @@ const DEFAULT_SETTINGS: MeetingNotesSettings = {
 interface PluginData extends Partial<MeetingNotesSettings> {
 	cachedEvents?: (Omit<CalendarEvent, 'start' | 'end'> & { start: string; end: string })[];
 	lastSync?: string;
+	/** The calendar link itself, stored here up to v1.1.3 */
+	icsUrl?: string;
 }
 
 export default class MeetingNotesPlugin extends Plugin {
@@ -30,25 +33,10 @@ export default class MeetingNotesPlugin extends Plugin {
 	events: CalendarEvent[] = [];
 	lastSync: Date | null = null;
 	syncFailed = false;
-	refreshInterval: number;
+	settingTab: MeetingNotesSettingTab;
 
 	async onload() {
 		await this.loadStoredData();
-
-		console.log('Meeting Notes plugin loaded');
-
-		// Fetch fresh events on startup
-		if (this.settings.icsUrl) {
-			this.fetchCalendarEvents();
-		}
-
-		// Auto-refresh every 12 hours
-		this.refreshInterval = window.setInterval(() => {
-			if (this.settings.icsUrl) {
-				this.fetchCalendarEvents();
-			}
-		}, 12 * 60 * 60 * 1000); // 12 hours in milliseconds
-		this.registerInterval(this.refreshInterval);
 
 		// Register the calendar view
 		this.registerView(
@@ -57,14 +45,19 @@ export default class MeetingNotesPlugin extends Plugin {
 		);
 
 		// Add settings tab
-		this.addSettingTab(new MeetingNotesSettingTab(this.app, this));
+		this.settingTab = new MeetingNotesSettingTab(this.app, this);
+		this.addSettingTab(this.settingTab);
+
+		// Fetch on startup, then every 12 hours
+		void this.fetchCalendarEvents();
+		this.registerInterval(window.setInterval(() => void this.fetchCalendarEvents(), 12 * 60 * 60 * 1000));
 
 		// Add command to open view
 		this.addCommand({
 			id: 'open-calendar-view',
 			name: 'Open calendar view',
 			callback: () => {
-				this.activateView();
+				void this.activateView();
 			}
 		});
 
@@ -73,21 +66,16 @@ export default class MeetingNotesPlugin extends Plugin {
 			id: 'refresh-calendar-events',
 			name: 'Refresh calendar events',
 			callback: () => {
-				this.fetchCalendarEvents(true);
+				void this.fetchCalendarEvents(true);
 			}
 		});
 
 		// Auto-open the calendar view on startup (desktop only)
 		this.app.workspace.onLayoutReady(() => {
 			if (!Platform.isMobile) {
-				this.activateView();
+				void this.activateView();
 			}
 		});
-	}
-
-	onunload() {
-		this.app.workspace.detachLeavesOfType(VIEW_TYPE_CALENDAR);
-		console.log('Meeting Notes plugin unloaded');
 	}
 
 	async activateView() {
@@ -113,12 +101,12 @@ export default class MeetingNotesPlugin extends Plugin {
 
 		// Reveal the leaf in case it is in a collapsed sidebar
 		if (leaf) {
-			workspace.revealLeaf(leaf);
+			await workspace.revealLeaf(leaf);
 		}
 	}
 
 	async loadStoredData() {
-		const { cachedEvents, lastSync, ...settings } = (await this.loadData() ?? {}) as PluginData;
+		const { cachedEvents, lastSync, icsUrl, ...settings } = (await this.loadData() ?? {}) as PluginData;
 		this.settings = { ...DEFAULT_SETTINGS, ...settings };
 		this.lastSync = lastSync ? new Date(lastSync) : null;
 		this.events = (cachedEvents ?? []).map(event => ({
@@ -126,6 +114,32 @@ export default class MeetingNotesPlugin extends Plugin {
 			start: new Date(event.start),
 			end: new Date(event.end)
 		}));
+		await this.migrateSettings(icsUrl);
+	}
+
+	// Up to v1.1.3 the link was plain text in data.json, and the template path had no extension
+	private async migrateSettings(icsUrl?: string) {
+		const { settings } = this;
+		const templatePath = settings.templatePath.endsWith('.md') ? settings.templatePath : `${settings.templatePath}.md`;
+		if (icsUrl === undefined && templatePath === settings.templatePath) return;
+
+		settings.templatePath = templatePath;
+		if (icsUrl) {
+			this.app.secretStorage.setSecret(DEFAULT_SECRET_NAME, icsUrl);
+			// data.json holds the only copy, so make sure the keychain has it before saving
+			if (this.app.secretStorage.getSecret(DEFAULT_SECRET_NAME) !== icsUrl) {
+				throw new Error('Could not move the calendar link to the keychain');
+			}
+			settings.calendarSecret = DEFAULT_SECRET_NAME;
+		}
+		await this.saveStoredData();
+	}
+
+	/** The calendar link from the keychain, or null if this device doesn't have it. */
+	getCalendarUrl(): string | null {
+		const { calendarSecret } = this.settings;
+		const url = calendarSecret ? this.app.secretStorage.getSecret(calendarSecret)?.trim() : null;
+		return url ? url.replace(/^webcal:/i, 'https:') : null;
 	}
 
 	// Always writes settings and events together, so saving one never drops the other
@@ -140,19 +154,20 @@ export default class MeetingNotesPlugin extends Plugin {
 	}
 
 	async fetchCalendarEvents(isManual: boolean = false) {
-		if (!this.settings.icsUrl) {
+		const url = this.getCalendarUrl();
+		if (!url) {
 			if (isManual) {
-				new Notice('Please configure ICS URL in settings');
+				new Notice('Add your calendar link in settings first');
 			}
 			return;
 		}
 
 		try {
 			if (isManual) {
-				new Notice('Fetching calendar events...');
+				new Notice('Refreshing calendar…');
 			}
 			const response = await requestUrl({
-				url: this.settings.icsUrl,
+				url,
 				method: 'GET'
 			});
 
@@ -165,20 +180,18 @@ export default class MeetingNotesPlugin extends Plugin {
 			this.syncFailed = false;
 			await this.saveStoredData();
 			this.refreshViews();
+			this.settingTab.update();
 
 			if (isManual) {
-				new Notice(`Loaded ${this.events.length} calendar events`);
+				new Notice(`Calendar updated: ${this.events.length} events`);
 			}
-			console.log('Calendar events loaded:');
-			this.events.forEach(event => {
-				console.log(`- ${event.summary}: ${event.start.toLocaleString()} to ${event.end.toLocaleString()}`);
-			});
 		} catch (error) {
 			console.error('Error fetching calendar:', error);
 			this.syncFailed = true;
 			this.refreshViews();
+			this.settingTab.update();
 			if (isManual) {
-				new Notice('Error fetching calendar events. Check console for details.');
+				new Notice('Couldn\'t update the calendar. Check the link in settings.');
 			}
 		}
 	}
@@ -249,7 +262,7 @@ class CalendarView extends ItemView {
 
 	private renderContent(container: HTMLElement) {
 		this.renderHeader(container);
-		if (!this.plugin.settings.icsUrl) {
+		if (!this.plugin.getCalendarUrl()) {
 			this.renderSetup(container);
 			return;
 		}
@@ -272,7 +285,7 @@ class CalendarView extends ItemView {
 
 	private renderHeader(container: HTMLElement) {
 		const header = container.createDiv({ cls: 'ctn-header' });
-		const configured = !!this.plugin.settings.icsUrl;
+		const configured = !!this.plugin.getCalendarUrl();
 		header.createDiv({ cls: 'ctn-month', text: configured ? moment(this.currentDate).format('MMMM YYYY') : 'Calendar' });
 		if (!configured) return;
 		const nav = header.createDiv({ cls: 'ctn-nav' });
@@ -287,7 +300,9 @@ class CalendarView extends ItemView {
 	private renderSetup(container: HTMLElement) {
 		const empty = container.createDiv({ cls: 'ctn-empty' });
 		empty.createDiv({ cls: 'ctn-empty-title', text: 'Connect your calendar' });
-		empty.createDiv({ text: 'Add the ICS link from Outlook, Google Calendar or another calendar to see your meetings here.' });
+		empty.createDiv({ text: this.plugin.settings.calendarSecret
+			? 'The calendar link isn\'t in the keychain on this device. Add it in settings to see your meetings here.'
+			: 'Add the ICS link from Outlook, Google Calendar or another calendar to see your meetings here.' });
 		const button = empty.createEl('button', { cls: 'mod-cta', text: 'Add calendar link' });
 		button.addEventListener('click', () => {
 			const setting = (this.app as unknown as { setting: { open(): void; openTabById(id: string): void } }).setting;
@@ -375,7 +390,8 @@ class CalendarView extends ItemView {
 		const body = row.createDiv({ cls: 'ctn-body' });
 		body.createDiv({ cls: 'ctn-title', text: event.summary });
 		const meta: string[] = [];
-		if (isNow) meta.push(`Ends ${moment(event.end).from(now)}`);
+		const minutesLeft = Math.ceil((event.end.getTime() - now.getTime()) / 60000);
+		if (isNow) meta.push(minutesLeft <= 90 ? `${minutesLeft} min left` : `Ends ${moment(event.end).from(now)}`);
 		else if (isFocus) meta.push(`Starts ${moment(event.start).from(now)}`);
 		if (allDay && this.isMultiDayEvent(event)) meta.push(`Until ${moment(event.end).subtract(1, 'ms').format('ddd D MMM')}`);
 		if (!allDay && moment(event.end).subtract(1, 'ms').isAfter(event.start, 'day')) meta.push(`Until ${moment(event.end).format('ddd D MMM HH:mm')}`);
@@ -487,15 +503,15 @@ class CalendarView extends ItemView {
 			}
 
 			// Read the template
-			const templatePath = this.plugin.settings.templatePath + '.md';
-			const templateFile = this.app.vault.getAbstractFileByPath(templatePath);
+			const templatePath = normalizePath(this.plugin.settings.templatePath);
+			const templateFile = this.app.vault.getFileByPath(templatePath);
 
 			if (!templateFile) {
 				new Notice(`Template not found: ${templatePath}`);
 				return;
 			}
 
-			const templateContent = await this.app.vault.read(templateFile as TFile);
+			const templateContent = await this.app.vault.read(templateFile);
 
 			const dateStr = formatIsoDate(event.start);
 			const timeStr = formatTime(event.start);
@@ -506,7 +522,6 @@ class CalendarView extends ItemView {
 			noteContent = noteContent.replace(/^time:.*$/gm, `time: ${timeStr}`);
 
 			// Format attendees as YAML list
-			console.log('Attendees found:', event.attendees);
 			if (event.attendees && event.attendees.length > 0) {
 				const attendeesList = event.attendees.map(a => `  - "[[${a}]]"`).join('\n');
 				noteContent = noteContent.replace(/^attendees:.*$/gm, `attendees:\n${attendeesList}`);
@@ -537,12 +552,6 @@ class CalendarView extends ItemView {
 				}
 			}
 
-			console.log('Event details:', {
-				summary: event.summary,
-				attendees: event.attendees,
-				hasDescription: !!event.description
-			});
-
 			const filePath = this.getNotePath(getNoteNames(event, this.plugin.events).create);
 			const folderPath = normalizePath(this.plugin.settings.notesFolder);
 
@@ -557,84 +566,8 @@ class CalendarView extends ItemView {
 			await this.app.workspace.getLeaf(false).openFile(newFile);
 		} catch (error) {
 			console.error('Error creating note:', error);
-			new Notice('Error creating note. Check console for details.');
+			new Notice('Couldn\'t create the note. See the console for details.');
 		}
-	}
-
-	async onClose() {
-		// Nothing to clean up
-	}
-}
-
-class SettingsModal extends Modal {
-	plugin: MeetingNotesPlugin;
-
-	constructor(app: App, plugin: MeetingNotesPlugin) {
-		super(app);
-		this.plugin = plugin;
-	}
-
-	onOpen() {
-		const { contentEl } = this;
-		contentEl.empty();
-
-		contentEl.createEl('h2', { text: 'Calendar Settings' });
-
-		new Setting(contentEl)
-			.setName('ICS Calendar URL')
-			.setDesc('Enter the URL to your ICS calendar file')
-			.addText(text => text
-				.setPlaceholder('https://example.com/calendar.ics')
-				.setValue(this.plugin.settings.icsUrl)
-				.onChange(async (value) => {
-					this.plugin.settings.icsUrl = value;
-					await this.plugin.saveStoredData();
-				}));
-
-		new Setting(contentEl)
-			.setName('Template Path')
-			.setDesc('Path to meeting note template (without .md extension)')
-			.addText(text => text
-				.setPlaceholder('Templates/Meeting')
-				.setValue(this.plugin.settings.templatePath)
-				.onChange(async (value) => {
-					this.plugin.settings.templatePath = value;
-					await this.plugin.saveStoredData();
-				}));
-
-		new Setting(contentEl)
-			.setName('Notes Folder')
-			.setDesc('Folder where meeting notes will be created')
-			.addText(text => text
-				.setPlaceholder('Notes')
-				.setValue(this.plugin.settings.notesFolder)
-				.onChange(async (value) => {
-					this.plugin.settings.notesFolder = value;
-					await this.plugin.saveStoredData();
-				}));
-
-		new Setting(contentEl)
-			.setName('Trim Teams Links')
-			.setDesc('Remove Microsoft Teams footer from meeting descriptions')
-			.addToggle(toggle => toggle
-				.setValue(this.plugin.settings.trimTeamsLinks)
-				.onChange(async (value) => {
-					this.plugin.settings.trimTeamsLinks = value;
-					await this.plugin.saveStoredData();
-				}));
-
-		new Setting(contentEl)
-			.addButton(btn => btn
-				.setButtonText('Close')
-				.setCta()
-				.onClick(() => {
-					this.close();
-				}));
-	}
-
-	onClose() {
-		const { contentEl } = this;
-		contentEl.empty();
 	}
 }
 
@@ -646,69 +579,59 @@ class MeetingNotesSettingTab extends PluginSettingTab {
 		this.plugin = plugin;
 	}
 
-	display(): void {
-		const {containerEl} = this;
+	getSettingDefinitions(): SettingDefinitionItem[] {
+		const { lastSync, syncFailed, events } = this.plugin;
+		const synced = lastSync ? `${events.length} events, updated ${moment(lastSync).format('D MMM HH:mm')}.` : 'Not updated yet.';
+		return [
+			{
+				type: 'group',
+				heading: 'Calendar',
+				items: [
+					{
+						name: 'Calendar link',
+						desc: 'Private ICS link from Outlook, Google Calendar or another calendar. Stored in the keychain, not in your vault.',
+						control: { type: 'secret', key: 'calendarSecret' }
+					},
+					{
+						name: 'Refresh now',
+						desc: `${syncFailed ? 'Last update failed. ' : ''}${synced} Refreshes every 12 hours.`,
+						action: () => { void this.plugin.fetchCalendarEvents(true); }
+					},
+					{
+						name: 'Hide all-day events',
+						control: { type: 'toggle', key: 'hideAllDayEvents' }
+					}
+				]
+			},
+			{
+				type: 'group',
+				heading: 'Meeting notes',
+				items: [
+					{
+						name: 'Template',
+						desc: 'New meeting notes start from this note.',
+						control: { type: 'file', key: 'templatePath', placeholder: 'Templates/Meeting.md' }
+					},
+					{
+						name: 'Folder',
+						desc: 'Where new meeting notes are saved.',
+						control: { type: 'folder', key: 'notesFolder', placeholder: 'Notes' }
+					},
+					{
+						name: 'Remove Teams join details',
+						desc: 'Leaves the Microsoft Teams footer out of the note.',
+						control: { type: 'toggle', key: 'trimTeamsLinks' }
+					}
+				]
+			}
+		];
+	}
 
-		containerEl.empty();
-
-		containerEl.createEl('h1', { text: 'Calendar to Notes Settings' });
-
-		containerEl.createEl('h2', { text: 'Calendar' });
-
-		new Setting(containerEl)
-			.setName('ICS Calendar URL')
-			.setDesc('Enter the URL to your ICS calendar file')
-			.addText(text => text
-				.setPlaceholder('https://example.com/calendar.ics')
-				.setValue(this.plugin.settings.icsUrl)
-				.onChange(async (value) => {
-					this.plugin.settings.icsUrl = value;
-					await this.plugin.saveStoredData();
-				}));
-
-		new Setting(containerEl)
-			.setName('Hide All-Day Events')
-			.setDesc('Hide all-day events from the calendar view')
-			.addToggle(toggle => toggle
-				.setValue(this.plugin.settings.hideAllDayEvents)
-				.onChange(async (value) => {
-					this.plugin.settings.hideAllDayEvents = value;
-					await this.plugin.saveStoredData();
-					this.plugin.refreshViews();
-				}));
-
-		containerEl.createEl('h2', { text: 'Note Creation' });
-
-		new Setting(containerEl)
-			.setName('Template Path')
-			.setDesc('Path to meeting note template (without .md extension)')
-			.addText(text => text
-				.setPlaceholder('Templates/Meeting')
-				.setValue(this.plugin.settings.templatePath)
-				.onChange(async (value) => {
-					this.plugin.settings.templatePath = value;
-					await this.plugin.saveStoredData();
-				}));
-
-		new Setting(containerEl)
-			.setName('Notes Folder')
-			.setDesc('Folder where meeting notes will be created')
-			.addText(text => text
-				.setPlaceholder('Notes')
-				.setValue(this.plugin.settings.notesFolder)
-				.onChange(async (value) => {
-					this.plugin.settings.notesFolder = value;
-					await this.plugin.saveStoredData();
-				}));
-
-		new Setting(containerEl)
-			.setName('Trim Teams Links')
-			.setDesc('Remove Microsoft Teams footer from meeting descriptions')
-			.addToggle(toggle => toggle
-				.setValue(this.plugin.settings.trimTeamsLinks)
-				.onChange(async (value) => {
-					this.plugin.settings.trimTeamsLinks = value;
-					await this.plugin.saveStoredData();
-				}));
+	// The default would save only the settings and drop the cached events
+	async setControlValue(key: string, value: unknown) {
+		Object.assign(this.plugin.settings, { [key]: value });
+		await this.plugin.saveStoredData();
+		if (key === 'calendarSecret') await this.plugin.fetchCalendarEvents(true);
+		this.plugin.refreshViews();
 	}
 }

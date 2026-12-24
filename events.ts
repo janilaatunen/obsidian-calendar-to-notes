@@ -24,7 +24,7 @@ export function getEventWindow(now: Date): { from: Date; to: Date } {
 /** Reads an ICS feed into the events that overlap the window around `now`, sorted by start. */
 export function parseEvents(icsData: string, now: Date): CalendarEvent[] {
 	const { from, to } = getEventWindow(now);
-	const vevents = new ICAL.Component(ICAL.parse(icsData)).getAllSubcomponents('vevent');
+	const vevents = new ICAL.Component(ICAL.parse(icsData) as unknown[]).getAllSubcomponents('vevent');
 
 	// A changed occurrence is its own VEVENT, linked to its series by UID
 	const changedByUid = new Map<string, ICAL.Component[]>();
@@ -82,7 +82,7 @@ export function parseEvents(icsData: string, now: Date): CalendarEvent[] {
 }
 
 function getAttendees(vevent: ICAL.Component): string[] {
-	return vevent.getAllProperties('attendee').flatMap(prop => prop.getParameter('cn') ?? []);
+	return vevent.getAllProperties('attendee').flatMap(prop => (prop.getParameter('cn') ?? []) as string | string[]);
 }
 
 const pad = (n: number) => String(n).padStart(2, '0');
