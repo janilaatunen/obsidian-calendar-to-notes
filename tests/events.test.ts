@@ -1,6 +1,7 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { CalendarEvent, getNoteNames, parseEvents } from './events';
+import { getNoteNames, parseEvents } from '../events.ts';
+import type { CalendarEvent } from '../events.ts';
 
 process.env.TZ = 'Europe/Helsinki';
 const now = new Date('2027-01-12T10:00:00+02:00');
@@ -48,8 +49,38 @@ test('an event that began before the window but is still running is kept', () =>
 	assert.equal(parse(vevent('UID:t', 'SUMMARY:Leave', 'DTSTART;VALUE=DATE:20261101', 'DTEND;VALUE=DATE:20261110')).length, 0);
 });
 
+test('a zone that the feed names but does not define is not read as local time', () => {
+	const at = (tzid: string, start: string) => vevent('UID:z', 'SUMMARY:Call', `DTSTART;TZID=${tzid}:${start}`, `DTEND;TZID=${tzid}:${start}`);
+	assert.deepEqual(starts(parse(at('America/New_York', '20270112T090000'))), ['Call 2027-01-12T14:00']);
+	assert.deepEqual(starts(parse(at('Asia/Kolkata', '20270112T090000'))), ['Call 2027-01-12T03:30']);
+	// An unknown name is still local time
+	assert.deepEqual(starts(parse(at('Head Office', '20270112T090000'))), ['Call 2027-01-12T07:00']);
+});
+
+test('a recurring event in a named zone follows its clock changes', () => {
+	const spring = new Date('2027-03-10T10:00:00Z');
+	const series = vevent('UID:z', 'SUMMARY:Call', 'DTSTART;TZID=America/New_York:20270313T090000', 'DTEND;TZID=America/New_York:20270313T093000', 'RRULE:FREQ=DAILY;COUNT=2');
+	assert.deepEqual(starts(parseEvents(`BEGIN:VCALENDAR\r\n${series}\r\nEND:VCALENDAR`, spring)),
+		['Call 2027-03-13T14:00', 'Call 2027-03-14T13:00']);
+});
+
+test('events cancelled only in the title are left out', () => {
+	const titled = (summary: string) => vevent('UID:c', `SUMMARY:${summary}`, 'DTSTART:20270112T080000Z', 'DTEND:20270112T083000Z');
+	assert.deepEqual(parse(titled('Canceled: Sync'), titled('Cancelled: Sync')), []);
+	assert.equal(parse(titled('Cancelled orders review')).length, 1);
+});
+
+test('all-day events are recognised from dates and from midnight to midnight', () => {
+	const allDay = (...lines: string[]) => parse(vevent('UID:d', 'SUMMARY:Day', ...lines))[0].allDay;
+	assert.equal(allDay('DTSTART;VALUE=DATE:20270112', 'DTEND;VALUE=DATE:20270113'), true);
+	assert.equal(allDay('DTSTART;VALUE=DATE:20270112'), true);
+	assert.equal(allDay('DTSTART:20270111T220000Z', 'DTEND:20270112T220000Z'), true);
+	assert.equal(allDay('DTSTART:20270112T080000Z', 'DTEND:20270112T090000Z'), false);
+	assert.equal(allDay('DTSTART:20270111T220000Z', 'DTEND:20270111T220000Z'), false);
+});
+
 const event = (summary: string, time: string): CalendarEvent => ({
-	uid: summary + time, summary, description: '', location: '', attendees: [],
+	uid: summary + time, summary, description: '', location: '', allDay: false, attendees: [],
 	start: new Date(`2027-01-12T${time}:00+02:00`), end: new Date(`2027-01-12T${time}:00+02:00`)
 });
 
