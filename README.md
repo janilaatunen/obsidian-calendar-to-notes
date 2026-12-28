@@ -1,6 +1,6 @@
 # Calendar to Notes
 
-> **⚠️ Disclaimer:** This plugin was vibe coded. Use at your own risk and back up your vault.
+> **⚠️ Disclaimer:** This plugin was built with AI coding agents. Use at your own risk and back up your vault.
 
 Sync ICS calendar events to Obsidian, view them in a sidebar calendar, and create meeting notes from templates.
 
