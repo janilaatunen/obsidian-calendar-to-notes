@@ -1,8 +1,12 @@
-import { App, Plugin, PluginSettingTab, SettingDefinitionItem, Notice, ItemView, WorkspaceLeaf, requestUrl, Platform, TFile, normalizePath, debounce, moment, setIcon } from 'obsidian';
-import { CalendarEvent, formatIsoDate, formatTime, getEventWindow, getNoteNames, parseEvents, WEEKS_AHEAD, WEEKS_BACK } from './events';
+import { App, ItemView, Notice, Platform, Plugin, PluginSettingTab, TFile, WorkspaceLeaf, debounce, moment, normalizePath, requestUrl, setIcon } from 'obsidian';
+import type { SettingDefinitionItem } from 'obsidian';
+import { WEEKS_AHEAD, WEEKS_BACK, formatIsoDate, formatTime, getEventWindow, getNoteNames, parseEvents, spansWholeDays } from './events.ts';
+import type { CalendarEvent } from './events.ts';
 
 const VIEW_TYPE_CALENDAR = 'calendar-view';
 const DEFAULT_SECRET_NAME = 'calendar-to-notes-link';
+const MINUTE = 60 * 1000;
+const REFRESH_INTERVAL = 12 * 60 * MINUTE;
 
 interface MeetingNotesSettings {
 	calendarSecret: string;
@@ -22,7 +26,7 @@ const DEFAULT_SETTINGS: MeetingNotesSettings = {
 
 // Settings and cached events share data.json
 interface PluginData extends Partial<MeetingNotesSettings> {
-	cachedEvents?: (Omit<CalendarEvent, 'start' | 'end'> & { start: string; end: string })[];
+	cachedEvents?: (Omit<CalendarEvent, 'start' | 'end' | 'allDay'> & { start: string; end: string; allDay?: boolean })[];
 	lastSync?: string;
 	/** The calendar link itself, stored here up to v1.1.3 */
 	icsUrl?: string;
@@ -48,9 +52,9 @@ export default class MeetingNotesPlugin extends Plugin {
 		this.settingTab = new MeetingNotesSettingTab(this.app, this);
 		this.addSettingTab(this.settingTab);
 
-		// Fetch on startup, then every 12 hours
+		// Fetch on startup, then every 12 hours. Timers stop while the computer sleeps, so check the clock instead.
 		void this.fetchCalendarEvents();
-		this.registerInterval(window.setInterval(() => void this.fetchCalendarEvents(), 12 * 60 * 60 * 1000));
+		this.registerInterval(window.setInterval(() => this.refreshIfDue(), 15 * MINUTE));
 
 		// Add command to open view
 		this.addCommand({
@@ -73,47 +77,32 @@ export default class MeetingNotesPlugin extends Plugin {
 		// Auto-open the calendar view on startup (desktop only)
 		this.app.workspace.onLayoutReady(() => {
 			if (!Platform.isMobile) {
-				void this.activateView();
+				void this.activateView(false);
 			}
 		});
 	}
 
-	async activateView() {
-		const { workspace } = this.app;
+	/** Settings can change on disk, for example when they sync from another device. */
+	async onExternalSettingsChange() {
+		await this.loadStoredData();
+		this.refreshViews();
+		this.settingTab.update();
+	}
 
-		let leaf: WorkspaceLeaf | null = null;
-		const leaves = workspace.getLeavesOfType(VIEW_TYPE_CALENDAR);
-
-		if (leaves.length > 0) {
-			// Close any duplicate views (keep only the first one)
-			for (let i = 1; i < leaves.length; i++) {
-				leaves[i].detach();
-			}
-			// Use the first (remaining) leaf
-			leaf = leaves[0];
-		} else {
-			// Create a new leaf in the right sidebar
-			leaf = workspace.getRightLeaf(false);
-			if (leaf) {
-				await leaf.setViewState({ type: VIEW_TYPE_CALENDAR, active: true });
-			}
-		}
-
-		// Reveal the leaf in case it is in a collapsed sidebar
-		if (leaf) {
-			await workspace.revealLeaf(leaf);
-		}
+	async activateView(active = true) {
+		await this.app.workspace.ensureSideLeaf(VIEW_TYPE_CALENDAR, 'secondary', { active, reveal: true });
 	}
 
 	async loadStoredData() {
 		const { cachedEvents, lastSync, icsUrl, ...settings } = (await this.loadData() ?? {}) as PluginData;
 		this.settings = { ...DEFAULT_SETTINGS, ...settings };
 		this.lastSync = lastSync ? new Date(lastSync) : null;
-		this.events = (cachedEvents ?? []).map(event => ({
-			...event,
-			start: new Date(event.start),
-			end: new Date(event.end)
-		}));
+		this.events = (cachedEvents ?? []).map(event => {
+			const start = new Date(event.start);
+			const end = new Date(event.end);
+			// Events saved by 1.2.0 and earlier have no allDay
+			return { ...event, start, end, allDay: event.allDay ?? spansWholeDays(start, end) };
+		});
 		await this.migrateSettings(icsUrl);
 	}
 
@@ -153,7 +142,12 @@ export default class MeetingNotesPlugin extends Plugin {
 		});
 	}
 
-	async fetchCalendarEvents(isManual: boolean = false) {
+	/** A failed update leaves lastSync as it was, so it is tried again at the next check. */
+	private refreshIfDue() {
+		if (Date.now() - (this.lastSync?.getTime() ?? 0) >= REFRESH_INTERVAL) void this.fetchCalendarEvents();
+	}
+
+	async fetchCalendarEvents(isManual = false) {
 		const url = this.getCalendarUrl();
 		if (!url) {
 			if (isManual) {
@@ -354,7 +348,7 @@ class CalendarView extends ItemView {
 				empty.createDiv({ text: `Events load from ${WEEKS_BACK} weeks back to ${WEEKS_AHEAD} weeks ahead.` });
 				return;
 			}
-			const next = this.plugin.events.find(e => e.start > this.currentDate && !this.isAllDayEvent(e));
+			const next = this.plugin.events.find(e => e.start > this.currentDate && !e.allDay);
 			if (next) {
 				empty.createDiv({ text: `Next: ${next.summary}, ${moment(next.start).format('ddd D MMM HH:mm')}` });
 				const button = empty.createEl('button', { text: `Go to ${moment(next.start).format('dddd')}`, attr: { 'data-focus': 'next' } });
@@ -364,13 +358,13 @@ class CalendarView extends ItemView {
 		}
 
 		// The meeting to act on: the current one, otherwise the next one today
-		const focus = isToday ? events.find(e => !this.isAllDayEvent(e) && e.end > now) : undefined;
+		const focus = isToday ? events.find(e => !e.allDay && e.end > now) : undefined;
 		const list = container.createDiv({ cls: 'ctn-list' });
 		events.forEach(event => this.renderEvent(list, event, now, event === focus));
 	}
 
 	private renderEvent(list: HTMLElement, event: CalendarEvent, now: Date, isFocus: boolean) {
-		const allDay = this.isAllDayEvent(event);
+		const { allDay } = event;
 		const hasNote = this.getNoteForEvent(event) !== null;
 		const isNow = !allDay && event.start <= now && event.end > now;
 		const row = list.createDiv({ cls: 'ctn-event' });
@@ -393,8 +387,11 @@ class CalendarView extends ItemView {
 		const minutesLeft = Math.ceil((event.end.getTime() - now.getTime()) / 60000);
 		if (isNow) meta.push(minutesLeft <= 90 ? `${minutesLeft} min left` : `Ends ${moment(event.end).from(now)}`);
 		else if (isFocus) meta.push(`Starts ${moment(event.start).from(now)}`);
-		if (allDay && this.isMultiDayEvent(event)) meta.push(`Until ${moment(event.end).subtract(1, 'ms').format('ddd D MMM')}`);
-		if (!allDay && moment(event.end).subtract(1, 'ms').isAfter(event.start, 'day')) meta.push(`Until ${moment(event.end).format('ddd D MMM HH:mm')}`);
+		// An event that ends at midnight does not reach into the next day
+		const lastMoment = moment(event.end).subtract(1, 'ms');
+		if (lastMoment.isAfter(event.start, 'day')) {
+			meta.push(`Until ${allDay ? lastMoment.format('ddd D MMM') : moment(event.end).format('ddd D MMM HH:mm')}`);
+		}
 		if (event.location) meta.push(event.location);
 		if (event.attendees.length) meta.push(event.attendees.length === 1 ? '1\u00a0person' : `${event.attendees.length}\u00a0people`);
 		if (meta.length) body.createDiv({ cls: 'ctn-meta', text: meta.join(' · ') });
@@ -431,55 +428,14 @@ class CalendarView extends ItemView {
 		const dayStart = moment(date).startOf('day').toDate();
 		const dayEnd = moment(date).endOf('day').toDate();
 
-		const filtered = this.plugin.events.filter(event => {
-			if (this.plugin.settings.hideAllDayEvents && this.isAllDayEvent(event)) return false;
-			// An event that ends at midnight does not reach into the next day
-			return event.start <= dayEnd && (event.end > dayStart || event.start >= dayStart);
-		});
-
-		// Sort events: all-day events first, then by start time
-		filtered.sort((a, b) => {
-			const aIsAllDay = this.isAllDayEvent(a);
-			const bIsAllDay = this.isAllDayEvent(b);
-
-			// All-day events come first
-			if (aIsAllDay && !bIsAllDay) return -1;
-			if (!aIsAllDay && bIsAllDay) return 1;
-
-			// Otherwise sort by start time
-			return a.start.getTime() - b.start.getTime();
-		});
-
-		return filtered;
-	}
-
-	isAllDayEvent(event: CalendarEvent): boolean {
-		const startHours = event.start.getHours();
-		const startMinutes = event.start.getMinutes();
-		const endHours = event.end.getHours();
-		const endMinutes = event.end.getMinutes();
-
-		return startHours === 0 && startMinutes === 0 && endHours === 0 && endMinutes === 0;
-	}
-
-	isMultiDayEvent(event: CalendarEvent): boolean {
-		const isAllDay = this.isAllDayEvent(event);
-		const startDate = new Date(event.start);
-		startDate.setHours(0, 0, 0, 0);
-		const endDate = new Date(event.end);
-		endDate.setHours(0, 0, 0, 0);
-
-		// Rounded, because a day can be 23 or 25 hours long
-		const daysDiff = Math.round((endDate.getTime() - startDate.getTime()) / (1000 * 60 * 60 * 24));
-
-		// For all-day events, they end at 00:00 of the next day
-		// So a 1-day event has daysDiff = 1, only >1 is truly multi-day
-		if (isAllDay) {
-			return daysDiff > 1;
-		}
-
-		// For timed events, if end date is after start date, it's multi-day
-		return endDate.getTime() > startDate.getTime();
+		return this.plugin.events
+			.filter(event => {
+				if (this.plugin.settings.hideAllDayEvents && event.allDay) return false;
+				// An event that ends at midnight does not reach into the next day
+				return event.start <= dayEnd && (event.end > dayStart || event.start >= dayStart);
+			})
+			// All-day events first, then by start time
+			.sort((a, b) => Number(b.allDay) - Number(a.allDay) || a.start.getTime() - b.start.getTime());
 	}
 
 	getNoteForEvent(event: CalendarEvent): TFile | null {
@@ -511,26 +467,7 @@ class CalendarView extends ItemView {
 				return;
 			}
 
-			const templateContent = await this.app.vault.read(templateFile);
-
-			const dateStr = formatIsoDate(event.start);
-			const timeStr = formatTime(event.start);
-
-			// Replace placeholders in template (preserve line breaks)
-			let noteContent = templateContent;
-			noteContent = noteContent.replace(/^date:.*$/gm, `date: ${dateStr}`);
-			noteContent = noteContent.replace(/^time:.*$/gm, `time: ${timeStr}`);
-
-			// Format attendees as YAML list
-			if (event.attendees && event.attendees.length > 0) {
-				const attendeesList = event.attendees.map(a => `  - "[[${a}]]"`).join('\n');
-				noteContent = noteContent.replace(/^attendees:.*$/gm, `attendees:\n${attendeesList}`);
-			} else {
-				noteContent = noteContent.replace(/^attendees:.*$/gm, `attendees:`);
-			}
-
-			// Remove description from frontmatter if it exists
-			noteContent = noteContent.replace(/^description:.*$/gm, '');
+			let noteContent = await this.app.vault.read(templateFile);
 
 			// Add meeting invite description at the bottom
 			if (event.description && event.description.trim()) {
@@ -562,11 +499,30 @@ class CalendarView extends ItemView {
 			}
 
 			const newFile = await this.app.vault.create(filePath, noteContent);
+			await this.fillProperties(newFile, event);
 			new Notice('Created note');
 			await this.app.workspace.getLeaf(false).openFile(newFile);
 		} catch (error) {
 			console.error('Error creating note:', error);
 			new Notice('Couldn\'t create the note. See the console for details.');
+		}
+	}
+
+	/** Fills in the properties that the template has, and leaves the rest of the note alone. */
+	private async fillProperties(file: TFile, event: CalendarEvent) {
+		try {
+			await this.app.fileManager.processFrontMatter(file, (properties: Record<string, unknown>) => {
+				if ('date' in properties) properties.date = formatIsoDate(event.start);
+				if ('time' in properties) properties.time = formatTime(event.start);
+				if ('attendees' in properties) {
+					properties.attendees = event.attendees.length ? event.attendees.map(name => `[[${name}]]`) : null;
+				}
+				// The description goes in the note itself
+				delete properties.description;
+			});
+		} catch (error) {
+			console.error('Error filling in note properties:', error);
+			new Notice('Couldn\'t fill in the note\'s properties. Check the properties in your template.');
 		}
 	}
 }

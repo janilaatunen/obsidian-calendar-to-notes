@@ -7,17 +7,18 @@ Sync ICS calendar events to Obsidian, view them in a sidebar calendar, and creat
 ## Features
 
 - **ICS Calendar Sync** - Connect to any ICS URL (Outlook, Google Calendar, etc.)
-- **Auto-refresh** - Loads on startup, refreshes every 12 hours, 4 weeks past + 6 weeks future
+- **Auto-refresh** - Loads on startup and every 12 hours, 4 weeks past + 6 weeks future. A failed update is tried again within 15 minutes
 - **Calendar Sidebar** - Week strip, compact day list and the current or next meeting highlighted (opens on startup on desktop)
 - **One-click Notes** - Create meeting notes from events using your template
 - **Sync Status** - Shows when events were last updated, and a Retry button if an update fails
 - **Teams Link Trimming** - Removes Microsoft Teams boilerplate from descriptions
-- **Recurring Events** - Follows moved and cancelled occurrences
+- **Recurring Events** - Follows moved occurrences
+- **Cancelled Events** - Left out, also when only the title says "Canceled:"
 - **All-day Events** - Shown on the correct days, or hidden with a setting
 
 ## Requirements
 
-Obsidian 1.13.2 or later.
+Obsidian 1.16 or later.
 
 ## Installation
 
@@ -86,17 +87,23 @@ attendees:
 ## Follow-up
 ```
 
-Fields `date`, `time`, and `attendees` auto-populate.
+The properties `date`, `time` and `attendees` are filled in when the template has them. The rest of the template is copied as it is.
 
 ## Development
+
+Needs Node 22.18 or later.
 
 ```bash
 npm install
 npm test
-npm run build
+npm run lint
+npm run build    # writes the plugin to dist/
+npm run dev      # same, and rebuilds when a file changes
 ```
 
-`npm version <new version>` updates `manifest.json` and `versions.json`.
+Builds never write to a vault. To try one, copy the files from `dist/` to `<vault>/.obsidian/plugins/calendar-to-notes/` and reload Obsidian. Leave `data.json` in that folder alone: it holds your settings.
+
+To release, run `npm version <version> --no-git-tag-version`, then `npm run build`, and attach the files in `dist/` to the GitHub release.
 
 ## License
 

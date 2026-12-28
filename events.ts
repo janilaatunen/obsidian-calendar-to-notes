@@ -7,6 +7,7 @@ export interface CalendarEvent {
 	location: string;
 	start: Date;
 	end: Date;
+	allDay: boolean;
 	attendees: string[];
 }
 
@@ -21,10 +22,64 @@ export function getEventWindow(now: Date): { from: Date; to: Date } {
 	return { from, to };
 }
 
+/** Uses the time zone data built into JavaScript, for feeds that name a zone without defining it. */
+class NamedTimezone extends ICAL.Timezone {
+	private readonly format: Intl.DateTimeFormat;
+
+	/** Throws a RangeError when the name is unknown. */
+	constructor(tzid: string) {
+		super({ tzid });
+		this.format = new Intl.DateTimeFormat('en-US', {
+			timeZone: tzid, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric',
+			hour: 'numeric', minute: 'numeric', second: 'numeric'
+		});
+	}
+
+	/** Seconds from UTC at a wall-clock time in this zone. */
+	utcOffset(time: ICAL.Time): number {
+		const wallClock = Date.UTC(time.year, time.month - 1, time.day, time.hour, time.minute, time.second);
+		// The first guess can be on the wrong side of a clock change, so correct it once
+		const guess = this.offsetAt(wallClock);
+		return this.offsetAt(wallClock - guess) / 1000;
+	}
+
+	private offsetAt(instant: number): number {
+		const parts = Object.fromEntries(this.format.formatToParts(instant).map(part => [part.type, Number(part.value)]));
+		return Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second) - instant;
+	}
+}
+
+/** ical.js reads a time in an undefined zone as local time, unless the zone is registered. */
+function registerNamedTimezones(calendar: ICAL.Component) {
+	for (const vevent of calendar.getAllSubcomponents('vevent')) {
+		for (const property of vevent.getAllProperties()) {
+			const tzid = property.getParameter('tzid');
+			if (typeof tzid !== 'string' || ICAL.TimezoneService.has(tzid) || calendar.getTimeZoneByID(tzid)) continue;
+			try {
+				ICAL.TimezoneService.register(new NamedTimezone(tzid), tzid);
+			} catch {
+				// Not a standard name, so its times stay local
+			}
+		}
+	}
+}
+
+/** Outlook can send an all-day event as midnight to midnight instead of as dates. */
+export function spansWholeDays(start: Date, end: Date): boolean {
+	return end > start && formatTime(start) === '00:00' && formatTime(end) === '00:00';
+}
+
+/** Outlook marks some cancelled meetings only in the title. */
+function isCancelled(item: ICAL.Event): boolean {
+	return item.component.getFirstPropertyValue('status') === 'CANCELLED' || /^cancell?ed:/i.test(item.summary ?? '');
+}
+
 /** Reads an ICS feed into the events that overlap the window around `now`, sorted by start. */
 export function parseEvents(icsData: string, now: Date): CalendarEvent[] {
 	const { from, to } = getEventWindow(now);
-	const vevents = new ICAL.Component(ICAL.parse(icsData) as unknown[]).getAllSubcomponents('vevent');
+	const calendar = new ICAL.Component(ICAL.parse(icsData) as unknown[]);
+	registerNamedTimezones(calendar);
+	const vevents = calendar.getAllSubcomponents('vevent');
 
 	// A changed occurrence is its own VEVENT, linked to its series by UID
 	const changedByUid = new Map<string, ICAL.Component[]>();
@@ -36,8 +91,10 @@ export function parseEvents(icsData: string, now: Date): CalendarEvent[] {
 
 	// Keyed by title and start, so an event repeated in the feed appears once
 	const found = new Map<string, CalendarEvent>();
-	const add = (item: ICAL.Event, uid: string, start: Date, end: Date) => {
-		if (item.component.getFirstPropertyValue('status') === 'CANCELLED') return;
+	const add = (item: ICAL.Event, uid: string, startDate: ICAL.Time, endDate: ICAL.Time) => {
+		if (isCancelled(item)) return;
+		const start = startDate.toJSDate();
+		const end = endDate.toJSDate();
 		if (end < from || start > to) return;
 		const summary = item.summary || 'Untitled event';
 		const key = `${summary}-${start.getTime()}`;
@@ -49,6 +106,7 @@ export function parseEvents(icsData: string, now: Date): CalendarEvent[] {
 			location: item.location || '',
 			start,
 			end,
+			allDay: startDate.isDate || spansWholeDays(start, end),
 			attendees: getAttendees(item.component)
 		});
 	};
@@ -61,7 +119,7 @@ export function parseEvents(icsData: string, now: Date): CalendarEvent[] {
 		const event = new ICAL.Event(vevent, { exceptions: changed });
 
 		if (!event.isRecurring()) {
-			add(event, event.uid, event.startDate.toJSDate(), event.endDate.toJSDate());
+			add(event, event.uid, event.startDate, event.endDate);
 			continue;
 		}
 
@@ -74,7 +132,7 @@ export function parseEvents(icsData: string, now: Date): CalendarEvent[] {
 			const utc = next.convertToZone(ICAL.Timezone.utcTimezone);
 			if (next.toString() in event.exceptions || utc.toString() in event.exceptions) continue;
 			const occurrence = event.getOccurrenceDetails(next);
-			add(occurrence.item, `${event.uid}-${original.getTime()}`, occurrence.startDate.toJSDate(), occurrence.endDate.toJSDate());
+			add(occurrence.item, `${event.uid}-${original.getTime()}`, occurrence.startDate, occurrence.endDate);
 		}
 	}
 
